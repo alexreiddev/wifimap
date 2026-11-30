@@ -18,6 +18,20 @@
 #include "esp_attr.h"
 #include "esp_timer.h"
 #include "soc/gpio_reg.h"
+#include "esp_task_wdt.h"
+#include "esp_idf_version.h"
+
+// BENCH_MODE (set by the [env:bench] build in platformio.ini) adds a serial log of
+// every state and relay change, a "BENCH" tag on screen, and serial commands that
+// inject faults (crash, hang, restart). Never install a bench build in the car.
+#ifndef BENCH_MODE
+#define BENCH_MODE 0
+#endif
+#if BENCH_MODE
+#define BLOG(...) Serial.printf(__VA_ARGS__)
+#else
+#define BLOG(...) do {} while (0)
+#endif
 
 // ---------------------------------------------------------------- pins
 // Shared SPI bus (ESP32-C3 Arduino defaults)
@@ -48,6 +62,12 @@ constexpr uint32_t PRIME_MS = 1500;         // fuel pump prime before first cran
 constexpr uint32_t MAX_CRANK_MS = 4000;     // hard limit per crank attempt
 constexpr uint32_t CRANK_COOLDOWN_MS = 8000;  // rest between crank attempts
 constexpr uint32_t STOP_HOLD_MS = 2000;     // hold START this long to switch off
+// Ignition switched on but never cranked (e.g. left on by mistake): switch it off
+// after this long to protect the battery and, on older cars, the ignition coil.
+// Only applies before the first crank, so it can never cut a running engine that
+// this firmware started. 0 disables it.
+constexpr uint32_t IGN_IDLE_OFF_MS = 10UL * 60UL * 1000UL;
+constexpr uint32_t WDT_TIMEOUT_S = 5;       // loop() hang -> reset after this long
 constexpr uint32_t SHORT_PRESS_MAX_MS = 1000;
 constexpr uint32_t STALL_CONFIRM_MS = 1500;  // engine-sense only
 constexpr uint32_t MENU_TIMEOUT_MS = 20000;
@@ -76,6 +96,7 @@ esp_timer_handle_t crankGuard = nullptr;
 
 // IGN is latched with gpio_hold so the pad keeps its level through a CPU reset.
 void setIgn(bool on) {
+  if (on != ignOn) BLOG("[%8lu] IGN  %s\n", (unsigned long)millis(), on ? "ON" : "off");
   gpio_num_t g = (gpio_num_t)PIN_IGN;
   gpio_set_direction(g, GPIO_MODE_OUTPUT);
   gpio_set_level(g, on ? 1 : 0);  // applied to the pad when the hold is released
@@ -90,13 +111,25 @@ void IRAM_ATTR startOffNow() {
   gpio_set_level((gpio_num_t)PIN_START, 0);
 }
 
+volatile bool crankGuardTripped = false;
+
 void crankGuardFired(void*) {
   // Runs from the esp_timer task, independent of loop(): if loop() ever hangs
   // mid-crank, the starter is still released.
   startOffNow();
+  crankGuardTripped = true;
 }
 
+uint32_t startOnAt = 0;
+
 void setStart(bool on) {
+  if (on && !startOn) {
+    startOnAt = millis();
+    BLOG("[%8lu] START ON\n", (unsigned long)startOnAt);
+  } else if (!on && startOn) {
+    BLOG("[%8lu] START off after %lu ms\n", (unsigned long)millis(),
+         (unsigned long)(millis() - startOnAt));
+  }
   gpio_num_t g = (gpio_num_t)PIN_START;
   gpio_hold_dis(g);  // START is never held across resets
   gpio_set_direction(g, GPIO_MODE_OUTPUT);
@@ -240,16 +273,24 @@ String flashMsg;
 uint32_t flashUntil = 0;
 bool dirty = true;
 
+const char* const MODE_NAMES[] = {"Setup",   "Locked",  "Armed", "Priming", "IgnOn",
+                                   "Cranking", "Running", "Menu",  "Enroll"};
+
 const char* const MENU_ITEMS[] = {"Add card", "Remove others", "Back"};
 constexpr int MENU_COUNT = 3;
 
 void setMode(Mode m, uint32_t now) {
+  if (m != mode) {
+    BLOG("[%8lu] mode %s -> %s\n", (unsigned long)now, MODE_NAMES[(int)mode],
+         MODE_NAMES[(int)m]);
+  }
   mode = m;
   modeSince = now;
   dirty = true;
 }
 
 void flash(const String& msg, uint32_t now, uint32_t ms = 2000) {
+  BLOG("[%8lu] msg \"%s\"\n", (unsigned long)now, msg.c_str());
   flashMsg = msg;
   flashUntil = now + ms;
   dirty = true;
@@ -322,7 +363,7 @@ void draw(uint32_t now) {
       break;
     case Mode::Locked:
       title = "LOCKED"; color = ST77XX_RED;
-      if (now < lockoutUntil) {
+      if ((int32_t)(lockoutUntil - now) > 0) {
         snprintf(buf, sizeof(buf), "Wait %lus", (unsigned long)((lockoutUntil - now) / 1000 + 1));
         line1 = "Too many bad taps"; line2 = buf;
       } else {
@@ -366,6 +407,12 @@ void draw(uint32_t now) {
   tft.fillRect(0, 0, tft.width(), 34, color);
   tft.setTextColor(ST77XX_BLACK);
   drawCentered(title, 9, 2, ST77XX_BLACK);
+#if BENCH_MODE
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_BLACK);
+  tft.setCursor(2, 2);
+  tft.print("BENCH");
+#endif
 
   if (mode == Mode::Menu) {
     for (int i = 0; i < MENU_COUNT; i++) {
@@ -395,7 +442,7 @@ void draw(uint32_t now) {
     tft.print(interlockActive() ? "PEDAL" : "pedal");
   }
 
-  if (now < flashUntil) {
+  if (flashUntil != 0 && (int32_t)(flashUntil - now) > 0) {
     tft.fillRect(0, 84, tft.width(), 22, ST77XX_WHITE);
     drawCentered(flashMsg.c_str(), 91, 1, ST77XX_BLACK);
   }
@@ -410,8 +457,10 @@ void setup() {
   esp_timer_create(&args, &crankGuard);
 
   esp_reset_reason_t why = esp_reset_reason();
+  // Brownout is included: a voltage dip while driving must not cut the engine.
+  // RTC memory is checked with a magic number, so a real power loss reads as off.
   bool warmReset = why == ESP_RST_SW || why == ESP_RST_PANIC || why == ESP_RST_INT_WDT ||
-                   why == ESP_RST_TASK_WDT || why == ESP_RST_WDT;
+                   why == ESP_RST_TASK_WDT || why == ESP_RST_WDT || why == ESP_RST_BROWNOUT;
   bool restoreIgn = warmReset && rtcMagic == RTC_MAGIC && rtcIgnOn == 1;
   setStart(false);
   setIgn(restoreIgn);
@@ -427,6 +476,9 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), encoderISR, CHANGE);
 
   Serial.begin(115200);
+#if BENCH_MODE
+  Serial.setTxTimeoutMs(0);  // never stall loop() when no USB host is reading
+#endif
 
   // 3) SPI devices
   SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, -1);
@@ -452,10 +504,64 @@ void setup() {
     setMode(Mode::Locked, now);
   }
 
+  // Make the task watchdog reset the chip (Arduino's default only prints a warning
+  // on some core versions), then watch loop().
+#if ESP_IDF_VERSION_MAJOR >= 5
+  esp_task_wdt_config_t wdtCfg = {};
+  wdtCfg.timeout_ms = WDT_TIMEOUT_S * 1000;
+  wdtCfg.idle_core_mask = 0;
+  wdtCfg.trigger_panic = true;
+  esp_task_wdt_reconfigure(&wdtCfg);
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_S, true);
+#endif
   enableLoopWDT();
   Serial.printf("Keyless ignition ready. Reset reason %d, %d card(s), IGN restored: %d\n",
                 (int)why, cardCount, (int)restoreIgn);
+#if BENCH_MODE
+  Serial.println("*** BENCH BUILD: do not install in the car. Type ? for commands. ***");
+#endif
 }
+
+// ---------------------------------------------------------------- bench commands
+#if BENCH_MODE
+void benchStatus(uint32_t now) {
+  Serial.printf("[%8lu] mode=%s IGN=%d START=%d pedal=%d engine=%d btn=%d hasCranked=%d "
+                "cards=%d\n",
+                (unsigned long)now, MODE_NAMES[(int)mode], (int)ignOn, (int)startOn,
+                (int)interlockActive(), (int)engineRunning(), (int)btn.down, (int)hasCranked,
+                cardCount);
+}
+
+void benchCommands(uint32_t now) {
+  while (Serial.available()) {
+    char c = Serial.read();
+    switch (c) {
+      case 's': benchStatus(now); break;
+      case 'c':
+        Serial.println("Forcing a crash (panic). IGN should stay on through the reset.");
+        Serial.flush();
+        abort();
+        break;
+      case 'h':
+        Serial.println("Hanging loop(). START must drop within 4.25 s, reset within ~5 s.");
+        Serial.flush();
+        while (true) {}  // no WDT feed: the task watchdog must reset the chip
+        break;
+      case 'r':
+        Serial.println("Software restart.");
+        Serial.flush();
+        esp_restart();
+        break;
+      case '?':
+        Serial.println("s = status, c = crash (panic), h = hang loop (watchdog), "
+                       "r = restart");
+        break;
+      default: break;
+    }
+  }
+}
+#endif
 
 // ---------------------------------------------------------------- loop
 uint32_t lastDraw = 0;
@@ -464,6 +570,15 @@ bool lastInterlock = false;
 void loop() {
   feedLoopWDT();
   uint32_t now = millis();
+#if BENCH_MODE
+  benchCommands(now);
+  if (crankGuardTripped) {
+    crankGuardTripped = false;
+    BLOG("[%8lu] crank guard timer fired (backup starter cut-off)\n", (unsigned long)now);
+  }
+#else
+  crankGuardTripped = false;
+#endif
   btn.update(now);
   int turns = readDetents();
   Card card;
@@ -480,7 +595,7 @@ void loop() {
       break;
 
     case Mode::Locked:
-      if (now < lockoutUntil) {
+      if ((int32_t)(lockoutUntil - now) > 0) {
         if (now - lastDraw > 1000) dirty = true;
         break;
       }
@@ -539,6 +654,11 @@ void loop() {
     case Mode::IgnOn:
       if (engineRunning()) {
         setMode(Mode::Running, now);
+        break;
+      }
+      if (IGN_IDLE_OFF_MS > 0 && !hasCranked && !btn.down && now - modeSince >= IGN_IDLE_OFF_MS) {
+        switchOff(now);
+        flash("IGN off: idle", now, 3000);
         break;
       }
       if (btn.pressed) {
@@ -630,7 +750,7 @@ void loop() {
     lastInterlock = il;
     dirty = true;
   }
-  if (flashUntil != 0 && now >= flashUntil) {
+  if (flashUntil != 0 && (int32_t)(now - flashUntil) >= 0) {
     flashUntil = 0;
     dirty = true;
   }
